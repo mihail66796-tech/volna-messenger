@@ -1,0 +1,6 @@
+-r requirements.txt
+httpx>=0.27,<1.0
+websockets>=13,<20
+pytest>=8,<10
+# для скрипта публичного туннеля scripts/public_tunnel.py
+paramiko>=3,<7

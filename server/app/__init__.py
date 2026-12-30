@@ -1,1 +1,0 @@
-"""Volna messenger server package."""

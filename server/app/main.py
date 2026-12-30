@@ -7,15 +7,16 @@ configured through optional environment variables (see README / render.yaml).
 from __future__ import annotations
 
 import asyncio
+import hmac
 import os
 import re
 import time
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from . import db
@@ -23,10 +24,18 @@ from .codes import normalize_code
 from .gifts import DAILY_BONUS, GIFT_BY_ID, GIFTS, START_BALANCE
 from .security import hash_password, new_token, pick_avatar_color, verify_password
 
-USERNAME_RE = re.compile(r"^[a-zA-Z0-9_]{3,32}$")
-MAX_TEXT_LEN = 4000
+USERNAME_RE = re.compile(r"^[a-zA-Z0-9_]{5,32}$")
+RESERVED_USERNAMES = {"volna", "owner", "volna_news"}
+MAX_TEXT_LEN = 4096
+MAX_CAPTION_LEN = 1024
+MAX_NAME_LEN = 64
+MAX_BIO_LEN = 70
+MAX_CHANNEL_TITLE = 128
+MAX_CHANNEL_DESC = 255
+MAX_STICKER_PACK_NAME = 30
+RESERVED_STICKER_NAMES = {"Волна", "Volna", "volna"}
 
-app = FastAPI(title="Волна API", version="1.0.0", docs_url="/docs", redoc_url=None)
+app = FastAPI(title="Волна API", version="2.0.0", docs_url="/docs", redoc_url=None)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -40,9 +49,10 @@ app.add_middleware(
 # Pydantic schemas
 # --------------------------------------------------------------------------- #
 class RegisterIn(BaseModel):
-    username: str = Field(min_length=3, max_length=32)
+    username: str = Field(min_length=5, max_length=32)
     password: str = Field(min_length=4, max_length=128)
-    display_name: str = Field(min_length=1, max_length=40)
+    display_name: str = Field(min_length=1, max_length=64)
+    email: str | None = Field(default=None, max_length=254)
 
 
 class LoginIn(BaseModel):
@@ -51,7 +61,11 @@ class LoginIn(BaseModel):
 
 
 class ProfileUpdateIn(BaseModel):
-    display_name: str = Field(min_length=1, max_length=40)
+    display_name: str | None = Field(default=None, max_length=120)
+    username: str | None = Field(default=None, max_length=40)
+    phone: str | None = Field(default=None, max_length=24)
+    bio: str | None = Field(default=None, max_length=200)
+    emoji_status: str | None = Field(default=None, max_length=16)
 
 
 class ChatCreateIn(BaseModel):
@@ -60,8 +74,16 @@ class ChatCreateIn(BaseModel):
 
 
 class MessageIn(BaseModel):
-    text: str
-    client_id: str | None = None
+    text: str = Field(default="", max_length=6000)
+    client_id: str | None = Field(default=None, max_length=64)
+    type: str = Field(default="text", max_length=16)
+    reply_to_id: int | None = None
+    media_url: str = Field(default="", max_length=512)
+    media_type: str = Field(default="", max_length=32)
+    media_name: str = Field(default="", max_length=255)
+    media_size: int = Field(default=0, ge=0)
+    duration_ms: int = Field(default=0, ge=0)
+    sticker_id: int | None = None
 
 
 class ReadIn(BaseModel):
@@ -140,20 +162,159 @@ class ConnectionManager:
                 continue
             await self.send_to_user(uid, payload)
 
+    async def broadcast_all(self, payload: dict[str, Any]) -> None:
+        """Отправить событие всем онлайн-пользователям (например, обновление аватара)."""
+        for uid in list(self._connections.keys()):
+            await self.send_to_user(uid, payload)
+
 
 manager = ConnectionManager()
 
 
 # --------------------------------------------------------------------------- #
-# Data helpers
+# Auth helpers & data helpers
 # --------------------------------------------------------------------------- #
+def bearer_token(authorization: str | None) -> str:
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="Требуется авторизация")
+    return authorization[7:].strip()
+
+
+def get_user(user_id: int) -> dict[str, Any] | None:
+    return db.query_one("SELECT * FROM users WHERE id=?", (user_id,))
+
+
+def get_user_by_token(token: str | None) -> dict[str, Any] | None:
+    if not token:
+        return None
+    return db.query_one(
+        """SELECT u.* FROM users u JOIN tokens t ON t.user_id=u.id WHERE t.token=?""",
+        (token,),
+    )
+
+
+def current_user(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    token = bearer_token(authorization)
+    row = db.query_one(
+        """SELECT u.* FROM users u JOIN tokens t ON t.user_id=u.id WHERE t.token=?""",
+        (token,),
+    )
+    if not row:
+        raise HTTPException(status_code=401, detail="Сессия истекла — войдите заново")
+    return row
+
+
+def optional_user(authorization: str | None = Header(default=None)) -> dict[str, Any] | None:
+    try:
+        return current_user(authorization)
+    except HTTPException:
+        return None
+
+
 def public_user(row: dict[str, Any]) -> dict[str, Any]:
+    now = db.now_ms()
+    premium_until = int(row.get("premium_until") or 0)
+    plan = row.get("premium_plan") or ""
+    active = premium_until > now and plan in ("premium", "premium_plus")
     return {
         "id": row["id"],
         "username": row["username"],
         "display_name": row["display_name"],
         "avatar_color": row["avatar_color"],
+        "avatar_url": row.get("avatar_url"),
+        "phone": row.get("phone") or "",
+        "bio": row.get("bio") or "",
+        "email": row.get("email") or "",
+        "email_verified": bool(row.get("email_verified", 0)),
+        "verified": bool(row.get("verified", 0)),
+        "is_bot": bool(row.get("is_bot", 0)),
+        "emoji_status": row.get("emoji_status") or "",
+        "premium_plan": plan if active else "",
+        "premium_active": active,
+        "premium_until": premium_until if active else 0,
         "online": manager.is_online(row["id"]),
+    }
+
+
+EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$")
+AVATAR_FILENAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,80}$")
+MAX_AVATAR_BYTES = 4 * 1024 * 1024
+
+
+def avatar_dir() -> str:
+    """Каталог для файлов аватаров (рядом с БД, если не задан AVATAR_DIR)."""
+    path = os.environ.get("AVATAR_DIR") or os.path.join(
+        os.path.dirname(os.path.abspath(db.DB_PATH)), "avatars"
+    )
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def remove_avatar_file(avatar_url: str | None) -> None:
+    if not avatar_url or not avatar_url.startswith("/avatars/"):
+        return
+    name = avatar_url[len("/avatars/"):]
+    if not AVATAR_FILENAME_RE.match(name):
+        return
+    try:
+        os.remove(os.path.join(avatar_dir(), name))
+    except OSError:
+        pass
+
+
+def detect_image_ext(data: bytes) -> str | None:
+    if data[:3] == b"\xff\xd8\xff":
+        return "jpg"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "png"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    return None
+
+
+TEST_USER_PATTERNS = [
+    "pub_alice%", "pub_bob%", "pub_%", "probe_%", "test_%", "test%",
+    "seed_%", "seed%", "e2e_%", "smoke_%", "demo_%", "admin_test%",
+]
+TEST_CODE_BATCH_PATTERNS = [
+    "pubtest%", "test-%", "test_%", "seed%", "e2e%", "smoke%", "pytest%",
+]
+
+
+def cleanup_test_data() -> dict[str, Any]:
+    """Удаляет тестовые аккаунты/чаты/коды, не трогая обычных пользователей."""
+    where = " OR ".join(["username LIKE ?"] * len(TEST_USER_PATTERNS))
+    rows = db.query(f"SELECT id, username FROM users WHERE {where}", TEST_USER_PATTERNS)
+    ids = [r["id"] for r in rows]
+    deleted_users = 0
+    deleted_chats = 0
+    deleted_codes = 0
+    if ids:
+        ph = ",".join("?" * len(ids))
+        with db.transaction() as conn:
+            # ORM нет: FK ON DELETE CASCADE удалит токены, членство, сообщения,
+            # инвентарь и транзакции; redeem_codes.used_by станет NULL.
+            conn.execute(f"DELETE FROM users WHERE id IN ({ph})", ids)
+            deleted_users = len(ids)
+            # Удаляем чаты, в которых не осталось участников (тестовые диалоги).
+            cur = conn.execute(
+                "DELETE FROM chats WHERE id NOT IN (SELECT DISTINCT chat_id FROM chat_members)"
+            )
+            deleted_chats = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+            code_where = " OR ".join(["batch LIKE ?"] * len(TEST_CODE_BATCH_PATTERNS))
+            cur = conn.execute(
+                f"DELETE FROM redeem_codes WHERE ({code_where}) OR "
+                "(used_by IS NULL AND batch IS NOT NULL AND (batch LIKE 'pubtest%' OR batch LIKE 'test%'))",
+                TEST_CODE_BATCH_PATTERNS,
+            )
+            deleted_codes = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+    remaining = db.query_one("SELECT COUNT(*) AS c FROM users")["c"]
+    return {
+        "ok": True,
+        "deleted_users": deleted_users,
+        "deleted_chats": deleted_chats,
+        "deleted_codes": deleted_codes,
+        "remaining_users": remaining,
     }
 
 
@@ -171,46 +332,74 @@ def wallet_payload(user_id: int) -> dict[str, Any]:
 
 
 def serialize_message(row: dict[str, Any]) -> dict[str, Any]:
+    sender = get_user(int(row["sender_id"]))
+    gift = GIFT_BY_ID.get(row.get("gift_id") or "")
+    reply = None
+    if row.get("reply_to_id"):
+        rrow = db.query_one("SELECT * FROM messages WHERE id=?", (row["reply_to_id"],))
+        if rrow:
+            ruser = get_user(int(rrow["sender_id"]))
+            reply = {
+                "id": rrow["id"],
+                "sender_id": rrow["sender_id"],
+                "sender_name": (ruser or {}).get("display_name") or "Пользователь",
+                "text": "" if rrow.get("deleted_for_all") else (rrow.get("text") or "")[:200],
+                "type": rrow.get("type") or "text",
+                "media_type": rrow.get("media_type") or "",
+                "deleted": bool(rrow.get("deleted_for_all")),
+            }
+    reaction_rows = db.query(
+        "SELECT emoji, user_id FROM message_reactions WHERE message_id=? ORDER BY created_at",
+        (row["id"],),
+    ) if not row.get("deleted_for_all") else []
+    grouped: dict[str, list[int]] = {}
+    for rr in reaction_rows:
+        grouped.setdefault(rr["emoji"], []).append(int(rr["user_id"]))
+    reactions = [
+        {"emoji": emoji, "count": len(users), "user_ids": users}
+        for emoji, users in grouped.items()
+    ]
+    gift_payload = None
+    if gift:
+        gift_payload = dict(gift)
+        prog = db.query_one(
+            "SELECT xp FROM gift_progress WHERE user_id=? AND gift_id=?",
+            (row["sender_id"], gift["id"]),
+        )
+        gift_payload["level"] = min(5, 1 + int((prog or {}).get("xp") or 0) // 50)
     return {
         "id": row["id"],
         "chat_id": row["chat_id"],
         "sender_id": row["sender_id"],
-        "type": row["type"],
-        "text": row["text"] or "",
-        "gift_id": row["gift_id"],
-        "gift": GIFT_BY_ID.get(row["gift_id"]) if row["gift_id"] else None,
-        "status": row["status"],
-        "client_id": row["client_id"],
+        "sender_name": (sender or {}).get("display_name") or "Пользователь",
+        "sender_username": (sender or {}).get("username") or "",
+        "sender_avatar_url": (sender or {}).get("avatar_url"),
+        "sender_avatar_color": (sender or {}).get("avatar_color") or "#2B8CFF",
+        "sender_verified": bool((sender or {}).get("verified", 0)),
+        "sender_is_bot": bool((sender or {}).get("is_bot", 0)),
+        "type": row.get("type") or "text",
+        "text": "" if row.get("deleted_for_all") else row["text"],
+        "gift": None if row.get("deleted_for_all") else gift_payload,
+        "gift_id": None if row.get("deleted_for_all") else row.get("gift_id"),
+        "client_id": row.get("client_id"),
+        "status": row.get("status") or "sent",
         "created_at": row["created_at"],
+        "edited_at": row.get("edited_at"),
+        "deleted_for_all": bool(row.get("deleted_for_all", 0)),
+        "forwarded_from": row.get("forwarded_from") or "",
+        "media_url": "" if row.get("deleted_for_all") else (row.get("media_url") or ""),
+        "media_type": "" if row.get("deleted_for_all") else (row.get("media_type") or ""),
+        "media_name": "" if row.get("deleted_for_all") else (row.get("media_name") or ""),
+        "media_size": 0 if row.get("deleted_for_all") else int(row.get("media_size") or 0),
+        "duration_ms": 0 if row.get("deleted_for_all") else int(row.get("duration_ms") or 0),
+        "sticker_id": None if row.get("deleted_for_all") else row.get("sticker_id"),
+        "call_status": row.get("call_status") or "",
+        "call_duration": int(row.get("call_duration") or 0),
+        "call_video": bool(row.get("call_video", 0)),
+        "service": row.get("service") or "",
+        "reply_to": reply,
+        "reactions": reactions,
     }
-
-
-def get_user(user_id: int) -> dict[str, Any] | None:
-    return db.query_one("SELECT * FROM users WHERE id=?", (user_id,))
-
-
-def get_user_by_token(token: str) -> dict[str, Any] | None:
-    row = db.query_one(
-        "SELECT u.* FROM tokens t JOIN users u ON u.id = t.user_id WHERE t.token=?",
-        (token,),
-    )
-    return row
-
-
-def bearer_token(authorization: str | None) -> str:
-    if not authorization:
-        raise HTTPException(status_code=401, detail="Требуется авторизация")
-    parts = authorization.split(" ", 1)
-    if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1].strip():
-        raise HTTPException(status_code=401, detail="Некорректный заголовок авторизации")
-    return parts[1].strip()
-
-
-async def current_user(authorization: str | None = Header(default=None)) -> dict[str, Any]:
-    user = get_user_by_token(bearer_token(authorization))
-    if not user:
-        raise HTTPException(status_code=401, detail="Сессия недействительна, войдите заново")
-    return user
 
 
 def require_member(chat_id: int, user_id: int) -> dict[str, Any]:
@@ -237,26 +426,76 @@ def chat_peer(chat_id: int, viewer_id: int) -> dict[str, Any] | None:
 
 
 def serialize_chat(chat_id: int, viewer_id: int) -> dict[str, Any]:
-    chat = db.query_one("SELECT * FROM chats WHERE id=?", (chat_id,))
-    member = require_member(chat_id, viewer_id)
-    peer = chat_peer(chat_id, viewer_id)
-    last_row = db.query_one(
-        "SELECT * FROM messages WHERE chat_id=? ORDER BY id DESC LIMIT 1", (chat_id,)
-    )
+    chat_row = db.query_one("SELECT * FROM chats WHERE id=?", (chat_id,)) or {}
+    kind = chat_row.get("kind") or "dm"
+    member = db.query_one("SELECT last_read_message_id FROM chat_members WHERE chat_id=? AND user_id=?", (chat_id, viewer_id))
+    last_id = int((member or {}).get("last_read_message_id") or 0)
     unread = db.query_one(
         """SELECT COUNT(*) AS c FROM messages
-           WHERE chat_id=? AND id > ? AND sender_id != ?""",
-        (chat_id, member["last_read_message_id"], viewer_id),
+           WHERE chat_id=? AND id > ? AND sender_id != ?
+             AND deleted_for_all=0
+             AND id NOT IN (SELECT message_id FROM message_hidden WHERE user_id=?)""",
+        (chat_id, last_id, viewer_id, viewer_id),
     )
-    last_message = serialize_message(last_row) if last_row else None
-    updated_at = last_row["created_at"] if last_row else chat["created_at"]
+    last_row = None
+    if kind != "saved":
+        last_row = db.query_one(
+            "SELECT * FROM messages WHERE chat_id=? AND deleted_for_all=0 ORDER BY id DESC LIMIT 1",
+            (chat_id,),
+        )
+    peer = None
+    title = chat_row.get("title") or ""
+    if kind == "dm":
+        other = db.query_one(
+            "SELECT user_id FROM chat_members WHERE chat_id=? AND user_id != ? LIMIT 1",
+            (chat_id, viewer_id),
+        )
+        if other:
+            peer_row = get_user(int(other["user_id"]))
+            if peer_row:
+                peer = public_user(peer_row)
+                title = peer["display_name"]
+    elif kind == "saved":
+        title = "Избранные"
+    elif kind == "channel":
+        title = title or "Канал"
+    elif kind == "bot":
+        bot = db.query_one("SELECT * FROM users WHERE username='volna'")
+        if bot:
+            peer = public_user(bot)
+            title = peer["display_name"]
+    updated = int(chat_row.get("updated_at") or 0)
+    if last_row:
+        updated = max(updated, int(last_row["created_at"]))
+    channel = None
+    if kind == "channel":
+        owner = get_user(int(chat_row.get("owner_id") or 0))
+        subs = db.query_one("SELECT COUNT(*) AS c FROM chat_members WHERE chat_id=?", (chat_id,))
+        channel = {
+            "id": chat_id,
+            "title": title,
+            "username": chat_row.get("username") or "",
+            "description": chat_row.get("description") or "",
+            "owner_id": chat_row.get("owner_id"),
+            "owner_name": (owner or {}).get("display_name") or ("Волна" if chat_row.get("username") == "volna_news" else ""),
+            "subscribers": int(subs["c"]) if subs else 0,
+            "subscribed": bool(member),
+            "announcements": (chat_row.get("username") == "volna_news"),
+        }
     return {
         "id": chat_id,
-        "peer": public_user(peer) if peer else None,
-        "last_message": last_message,
+        "kind": kind,
+        "title": title,
+        "username": chat_row.get("username") or "",
+        "description": chat_row.get("description") or "",
+        "pinned": bool(chat_row.get("pinned", 0)) or (kind == "channel" and chat_row.get("username") == "volna_news"),
+        "peer": peer,
+        "channel": channel,
+        "last_message": serialize_message(last_row) if last_row else None,
         "unread_count": int(unread["c"]) if unread else 0,
-        "updated_at": updated_at,
-        "created_at": chat["created_at"],
+        "updated_at": updated,
+        "created_at": chat_row.get("created_at"),
+        "owner_id": chat_row.get("owner_id"),
     }
 
 
@@ -268,6 +507,7 @@ def get_or_create_chat(user_id: int, peer_id: int) -> int:
     existing = db.query_one(
         """SELECT cm1.chat_id FROM chat_members cm1
            JOIN chat_members cm2 ON cm1.chat_id = cm2.chat_id
+           JOIN chats c ON c.id = cm1.chat_id AND c.kind='dm'
            WHERE cm1.user_id=? AND cm2.user_id=? LIMIT 1""",
         (user_id, peer_id),
     )
@@ -296,11 +536,30 @@ def create_message(
     text: str = "",
     gift_id: str | None = None,
     client_id: str | None = None,
+    reply_to_id: int | None = None,
+    forwarded_from: str = "",
+    media_url: str = "",
+    media_type: str = "",
+    media_name: str = "",
+    media_size: int = 0,
+    duration_ms: int = 0,
+    sticker_id: int | None = None,
+    call_status: str = "",
+    call_duration: int = 0,
+    call_video: bool = False,
+    service: str = "",
 ) -> dict[str, Any]:
+    now = db.now_ms()
     msg_id = db.execute(
-        """INSERT INTO messages(chat_id, sender_id, type, text, gift_id, client_id, status, created_at)
-           VALUES (?,?,?,?,?,?, 'sent', ?)""",
-        (chat_id, sender_id, mtype, text, gift_id, client_id, db.now_ms()),
+        """INSERT INTO messages(chat_id, sender_id, type, text, gift_id, client_id, status, created_at,
+                                reply_to_id, forwarded_from, media_url, media_type, media_name, media_size,
+                                duration_ms, sticker_id, call_status, call_duration, call_video, service)
+           VALUES (?,?,?,?,?,?, 'sent', ?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (
+            chat_id, sender_id, mtype, text, gift_id, client_id, now,
+            reply_to_id, forwarded_from, media_url, media_type, media_name, media_size,
+            duration_ms, sticker_id, call_status, call_duration, 1 if call_video else 0, service,
+        ),
     )
     row = db.query_one("SELECT * FROM messages WHERE id=?", (msg_id,))
     assert row is not None
@@ -383,7 +642,7 @@ async def health() -> dict[str, Any]:
 
 @app.get("/")
 async def root() -> dict[str, Any]:
-    return {"name": "Волна API", "version": "1.0.0", "docs": "/docs", "health": "/health"}
+    return {"name": "Волна API", "version": "2.0.0", "docs": "/docs", "health": "/health"}
 
 
 @app.post("/api/auth/register")
@@ -392,28 +651,39 @@ async def register(payload: RegisterIn) -> dict[str, Any]:
     if not USERNAME_RE.match(username):
         raise HTTPException(
             status_code=422,
-            detail="Логин: 3–32 символа, только латиница, цифры и «_»",
+            detail="Логин: 5–32 символа, только латиница, цифры и «_»",
         )
-    display_name = payload.display_name.strip()
+    if username in RESERVED_USERNAMES:
+        raise HTTPException(status_code=409, detail="Этот юзернейм занят")
+    display_name = payload.display_name.strip()[:MAX_NAME_LEN]
     if not display_name:
         raise HTTPException(status_code=422, detail="Укажите отображаемое имя")
     exists = db.query_one("SELECT id FROM users WHERE username=?", (username,))
     if exists:
-        raise HTTPException(status_code=409, detail="Такой логин уже занят")
+        raise HTTPException(status_code=409, detail="Этот юзернейм занят")
+    email = (payload.email or "").strip().lower() or None
+    if email:
+        if not EMAIL_RE.match(email):
+            raise HTTPException(status_code=422, detail="Некорректный email")
+        if db.query_one("SELECT id FROM users WHERE lower(email)=?", (email,)):
+            raise HTTPException(status_code=409, detail="Эта почта уже используется")
     now = db.now_ms()
     password_hash = hash_password(payload.password)
     color = pick_avatar_color(username)
     with db.transaction() as conn:
         cur = conn.execute(
-            """INSERT INTO users(username, password_hash, display_name, avatar_color, balance, created_at)
-               VALUES (?,?,?,?,?,?)""",
-            (username, password_hash, display_name, color, START_BALANCE, now),
+            """INSERT INTO users(username, password_hash, display_name, avatar_color, balance, created_at,
+                                  email, email_verified)
+               VALUES (?,?,?,?,?,?,?,?)""",
+            (username, password_hash, display_name, color, START_BALANCE, now, email, 0),
         )
         user_id = int(cur.lastrowid)
         conn.execute(
             "INSERT INTO wallet_transactions(user_id, amount, kind, note, created_at) VALUES (?,?,?,?,?)",
             (user_id, START_BALANCE, "welcome", "Приветственный бонус", now),
         )
+    from . import extras as _extras
+    await _extras.on_user_registered(user_id)
     token = new_token()
     db.execute(
         "INSERT INTO tokens(token, user_id, created_at) VALUES (?,?,?)",
@@ -470,13 +740,131 @@ async def get_me(user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]
 async def update_me(
     payload: ProfileUpdateIn, user: dict[str, Any] = Depends(current_user)
 ) -> dict[str, Any]:
-    name = payload.display_name.strip()
-    if not name:
-        raise HTTPException(status_code=422, detail="Имя не может быть пустым")
-    db.execute("UPDATE users SET display_name=? WHERE id=?", (name, user["id"]))
+    fields: list[str] = []
+    values: list[Any] = []
+    if payload.display_name is not None:
+        name = payload.display_name.strip()
+        if not name:
+            raise HTTPException(status_code=422, detail="Имя не может быть пустым")
+        if len(name) > MAX_NAME_LEN:
+            raise HTTPException(status_code=422, detail=f"Имя не длиннее {MAX_NAME_LEN} символов")
+        fields.append("display_name=?")
+        values.append(name)
+    if payload.username is not None:
+        username = payload.username.strip().lower()
+        if not USERNAME_RE.match(username):
+            raise HTTPException(status_code=422, detail="Юзернейм: 5–32 символа, латиница, цифры и «_»")
+        if username in RESERVED_USERNAMES and username != user.get("username"):
+            raise HTTPException(status_code=409, detail="Этот юзернейм занят")
+        taken = db.query_one("SELECT id FROM users WHERE lower(username)=? AND id != ?", (username, user["id"]))
+        if taken:
+            raise HTTPException(status_code=409, detail="Этот юзернейм занят")
+        fields.append("username=?")
+        values.append(username)
+    if payload.phone is not None:
+        phone = payload.phone.strip()
+        if phone and not re.match(r"^[0-9+()\- ]{5,24}$", phone):
+            raise HTTPException(status_code=422, detail="Некорректный номер телефона")
+        fields.append("phone=?")
+        values.append(phone)
+    if payload.bio is not None:
+        bio = payload.bio.strip()
+        if len(bio) > MAX_BIO_LEN:
+            raise HTTPException(status_code=422, detail=f"О себе — до {MAX_BIO_LEN} символов")
+        fields.append("bio=?")
+        values.append(bio)
+    if payload.emoji_status is not None:
+        status = payload.emoji_status.strip()
+        now = db.now_ms()
+        premium = int(user.get("premium_until") or 0) > now and (user.get("premium_plan") or "") in ("premium", "premium_plus")
+        if status and not premium:
+            raise HTTPException(status_code=402, detail="Нужна подписка «Волна Premium»")
+        fields.append("emoji_status=?")
+        values.append(status[:16])
+    if not fields:
+        raise HTTPException(status_code=422, detail="Нет изменений")
+    values.append(user["id"])
+    db.execute(f"UPDATE users SET {', '.join(fields)} WHERE id=?", values)
     updated = get_user(user["id"])
     assert updated is not None
-    return {"user": public_user(updated)}
+    result = public_user(updated)
+    await manager.broadcast_all({"type": "user_updated", "user": result})
+    return {"user": result}
+
+
+@app.post("/api/me/avatar")
+async def upload_avatar(
+    file: UploadFile = File(...), user: dict[str, Any] = Depends(current_user)
+) -> dict[str, Any]:
+    """Загрузка фото-аватарки (JPEG/PNG/WebP, до 4 МБ)."""
+    data = await file.read(MAX_AVATAR_BYTES + 1)
+    if len(data) > MAX_AVATAR_BYTES:
+        raise HTTPException(status_code=413, detail="Файл больше 4 МБ")
+    ext = detect_image_ext(data)
+    if ext is None:
+        raise HTTPException(status_code=400, detail="Поддерживаются только JPEG, PNG и WebP")
+    old_url = user.get("avatar_url")
+    name = f"u{user['id']}_{int(time.time() * 1000)}.{ext}"
+    path = os.path.join(avatar_dir(), name)
+    with open(path, "wb") as fh:
+        fh.write(data)
+    new_url = f"/avatars/{name}"
+    db.execute("UPDATE users SET avatar_url=? WHERE id=?", (new_url, user["id"]))
+    remove_avatar_file(old_url)
+    updated = get_user(user["id"])
+    assert updated is not None
+    result = public_user(updated)
+    await manager.broadcast_all({"type": "user_updated", "user": result})
+    return {"user": result}
+
+
+@app.delete("/api/me/avatar")
+async def delete_avatar(user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
+    old_url = user.get("avatar_url")
+    db.execute("UPDATE users SET avatar_url=NULL WHERE id=?", (user["id"],))
+    remove_avatar_file(old_url)
+    updated = get_user(user["id"])
+    assert updated is not None
+    result = public_user(updated)
+    await manager.broadcast_all({"type": "user_updated", "user": result})
+    return {"user": result}
+
+
+@app.get("/avatars/{filename}")
+async def get_avatar(filename: str) -> FileResponse:
+    if not AVATAR_FILENAME_RE.match(filename) or ".." in filename:
+        raise HTTPException(status_code=404, detail="Файл не найден")
+    path = os.path.join(avatar_dir(), filename)
+    if not os.path.isfile(path):
+        raise HTTPException(status_code=404, detail="Файл не найден")
+    ext = filename.rsplit(".", 1)[-1].lower()
+    media = {"jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png", "webp": "image/webp"}.get(ext, "application/octet-stream")
+    return FileResponse(path, media_type=media, headers={"Cache-Control": "public, max-age=86400"})
+
+
+@app.post("/api/admin/cleanup")
+async def admin_cleanup(
+    x_admin_secret: str | None = Header(default=None, alias="X-Admin-Secret"),
+) -> dict[str, Any]:
+    """Безопасная очистка тестовых аккаунтов и данных (нужен заголовок X-Admin-Secret)."""
+    secret = os.environ.get("ADMIN_SECRET", "")
+    if not secret:
+        raise HTTPException(status_code=503, detail="Очистка не настроена: задайте ADMIN_SECRET")
+    if not x_admin_secret or not hmac.compare_digest(x_admin_secret, secret):
+        raise HTTPException(status_code=403, detail="Неверный секрет администратора")
+    return cleanup_test_data()
+
+
+@app.on_event("startup")
+async def _startup_cleanup() -> None:
+    """При старте безопасно подчищаем тестовые аккаунты (можно отключить CLEANUP_TEST_USERS=0)."""
+    if os.environ.get("CLEANUP_TEST_USERS", "1") != "0":
+        try:
+            result = cleanup_test_data()
+            if result["deleted_users"] or result["deleted_chats"] or result["deleted_codes"]:
+                print(f"[cleanup] startup: {result}")
+        except Exception as exc:  # не мешаем запуску сервера
+            print(f"[cleanup] startup skipped: {exc}")
 
 
 @app.get("/api/users/search")
@@ -505,11 +893,13 @@ async def search_users(
 # --------------------------------------------------------------------------- #
 @app.get("/api/chats")
 async def list_chats(user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
+    from . import extras as _extras
+    _extras.ensure_system_chats(user["id"])
     rows = db.query(
         "SELECT chat_id FROM chat_members WHERE user_id=?", (user["id"],)
     )
     chats = [serialize_chat(r["chat_id"], user["id"]) for r in rows]
-    chats.sort(key=lambda c: c["updated_at"], reverse=True)
+    chats.sort(key=lambda c: (1 if c.get("pinned") else 0, c["updated_at"]), reverse=True)
     return {"chats": chats}
 
 
@@ -545,13 +935,16 @@ async def chat_history(
     if before_id is not None:
         rows = db.query(
             """SELECT * FROM messages WHERE chat_id=? AND id < ?
+               AND id NOT IN (SELECT message_id FROM message_hidden WHERE user_id=?)
                ORDER BY id DESC LIMIT ?""",
-            (chat_id, before_id, limit),
+            (chat_id, before_id, user["id"], limit),
         )
     else:
         rows = db.query(
-            "SELECT * FROM messages WHERE chat_id=? ORDER BY id DESC LIMIT ?",
-            (chat_id, limit),
+            """SELECT * FROM messages WHERE chat_id=?
+               AND id NOT IN (SELECT message_id FROM message_hidden WHERE user_id=?)
+               ORDER BY id DESC LIMIT ?""",
+            (chat_id, user["id"], limit),
         )
     rows.reverse()
     return {
@@ -566,12 +959,52 @@ async def send_message(
     chat_id: int, payload: MessageIn, user: dict[str, Any] = Depends(current_user)
 ) -> dict[str, Any]:
     require_member(chat_id, user["id"])
+    chat = db.query_one("SELECT * FROM chats WHERE id=?", (chat_id,))
+    if not chat:
+        raise HTTPException(status_code=404, detail="Чат не найден")
+    kind = chat.get("kind") or "dm"
+    if kind == "channel":
+        member = require_member(chat_id, user["id"])
+        is_admin = chat.get("owner_id") == user["id"] or member.get("role") in ("admin", "owner")
+        if chat.get("username") == "volna_news":
+            is_admin = user["username"] == "owner" or bool(user.get("is_bot"))
+        if not is_admin:
+            raise HTTPException(status_code=403, detail="Публиковать могут только администраторы канала")
     text = payload.text.strip()
-    if not text:
+    mtype = payload.type or "text"
+    if mtype not in ("text", "gift", "media", "voice", "sticker", "call", "service"):
+        mtype = "text"
+    if payload.media_url and mtype == "text":
+        mtype = "media"
+    if payload.sticker_id is not None and mtype == "text":
+        mtype = "sticker"
+    has_payload = bool(payload.media_url or payload.sticker_id is not None or mtype in ("gift", "call", "service"))
+    if not text and not has_payload:
         raise HTTPException(status_code=422, detail="Пустое сообщение")
-    if len(text) > MAX_TEXT_LEN:
-        raise HTTPException(status_code=422, detail="Сообщение слишком длинное")
-    row = create_message(chat_id, user["id"], text=text, client_id=payload.client_id)
+    limit_text = MAX_CAPTION_LEN if mtype in ("media", "voice", "sticker") else MAX_TEXT_LEN
+    if len(text) > limit_text:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Текст не длиннее {limit_text} символов" if mtype in ("media", "voice", "sticker") else "Сообщение слишком длинное",
+        )
+    reply_to_id = payload.reply_to_id
+    if reply_to_id is not None:
+        r = db.query_one("SELECT id FROM messages WHERE id=? AND chat_id=?", (reply_to_id, chat_id))
+        if not r:
+            raise HTTPException(status_code=422, detail="Сообщение для ответа не найдено")
+    sticker_url = ""
+    if payload.sticker_id is not None:
+        st = db.query_one("SELECT * FROM stickers WHERE id=?", (payload.sticker_id,))
+        if not st:
+            raise HTTPException(status_code=404, detail="Стикер не найден")
+        sticker_url = st["url"]
+    row = create_message(
+        chat_id, user["id"], mtype=mtype, text=text, client_id=payload.client_id,
+        reply_to_id=reply_to_id, media_url=payload.media_url or sticker_url,
+        media_type=payload.media_type, media_name=payload.media_name,
+        media_size=payload.media_size, duration_ms=payload.duration_ms,
+        sticker_id=payload.sticker_id,
+    )
     await push_message(row)
     fresh = db.query_one("SELECT * FROM messages WHERE id=?", (row["id"],))
     return {"message": serialize_message(fresh or row), "wallet": wallet_payload(user["id"])}
@@ -646,14 +1079,14 @@ async def claim_bonus(user: dict[str, Any] = Depends(current_user)) -> dict[str,
 async def topup(
     payload: TopUpIn, user: dict[str, Any] = Depends(current_user)
 ) -> dict[str, Any]:
-    """Бесплатное демо-пополнение для тестирования (реальные платежи не подключены)."""
+    """Бесплатное демо-пополнение баланса."""
     amount = payload.amount
     now = db.now_ms()
     with db.transaction() as conn:
         conn.execute("UPDATE users SET balance = balance + ? WHERE id=?", (amount, user["id"]))
         conn.execute(
             "INSERT INTO wallet_transactions(user_id, amount, kind, note, created_at) VALUES (?,?,?,?,?)",
-            (user["id"], amount, "demo", "Демо-пополнение (тестовые рублики)", now),
+            (user["id"], amount, "demo", "Демо-пополнение", now),
         )
     wallet = wallet_payload(user["id"])
     await manager.send_to_user(
@@ -662,7 +1095,7 @@ async def topup(
     return {
         "status": "demo",
         "credited": amount,
-        "message": f"Демо-пополнение: +{amount} рубликов (тестовые, не настоящие деньги)",
+        "message": f"Демо-пополнение: +{amount} рубликов",
         "requested_amount": amount,
         "wallet": wallet,
     }
@@ -672,7 +1105,7 @@ async def topup(
 async def redeem_code(
     payload: RedeemIn, user: dict[str, Any] = Depends(current_user)
 ) -> dict[str, Any]:
-    """Атомарная активация кода пополнения (код с FunPay): код уникален и одноразовый."""
+    """Атомарная активация кода пополнения (код пополнения): код уникален и одноразовый."""
     code = normalize_code(payload.code)
     if not code:
         raise HTTPException(status_code=422, detail="Введите код")
@@ -945,7 +1378,10 @@ async def websocket_endpoint(ws: WebSocket, token: str | None = Query(default=No
                             {"type": "error", "message": exc.detail, "client_id": data.get("client_id")}
                         )
             else:
-                await ws.send_json({"type": "error", "message": f"Неизвестный тип: {mtype}"})
+                from . import extras as _extras
+                handled = await _extras.handle_ws(ws, user_id, data)
+                if not handled:
+                    await ws.send_json({"type": "error", "message": f"Неизвестный тип: {mtype}"})
     finally:
         went_offline = await manager.disconnect(user_id, ws)
         if went_offline:
@@ -956,6 +1392,10 @@ async def websocket_endpoint(ws: WebSocket, token: str | None = Query(default=No
             await manager.broadcast(
                 list(peer_ids), {"type": "presence", "user_id": user_id, "online": False}
             )
+
+
+from . import extras as _extras_module  # noqa: E402
+_extras_module.install(app)
 
 
 @app.exception_handler(HTTPException)

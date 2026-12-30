@@ -1,0 +1,15 @@
+# Локальный запуск сервера «Волна» в Docker (опционально):
+#   cd server && docker compose up --build
+# Сервер будет доступен на http://localhost:8000
+services:
+  volna-server:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      PORT: "8000"
+      DATABASE_PATH: /app/data/volna.db
+    volumes:
+      - volna-data:/app/data
+volumes:
+  volna-data:

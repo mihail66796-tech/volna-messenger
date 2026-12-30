@@ -1,0 +1,18 @@
+# Render Blueprint: бесплатный веб-сервис (Docker) для сервера «Волна».
+# Как задеплоить — пошагово описано в ~/Documents/volna-README.md.
+# Секретов в файле нет: обязательных секретных переменных сервер не требует.
+services:
+  - type: web
+    name: volna-server
+    runtime: docker
+    plan: free
+    region: frankfurt
+    dockerfilePath: ./server/Dockerfile
+    dockerContext: ./server
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: DATABASE_PATH
+        value: /app/data/volna.db
+      - key: PORT
+        value: "8000"
