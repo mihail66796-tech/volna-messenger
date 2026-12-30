@@ -52,6 +52,9 @@ def _init_schema(conn: sqlite3.Connection) -> None:
             password_hash TEXT NOT NULL,
             display_name  TEXT NOT NULL,
             avatar_color  TEXT NOT NULL DEFAULT '#2B8CFF',
+            avatar_url    TEXT,
+            phone         TEXT NOT NULL DEFAULT '',
+            bio           TEXT NOT NULL DEFAULT '',
             balance       INTEGER NOT NULL DEFAULT 500,
             last_bonus_date TEXT,
             created_at    INTEGER NOT NULL
@@ -111,6 +114,15 @@ def _init_schema(conn: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_redeem_codes_used_by ON redeem_codes(used_by);
         """
     )
+    # Миграции: добавляем новые колонки в существующие БД.
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(users)").fetchall()}
+    for _col, _ddl in (
+        ("avatar_url", "TEXT"),
+        ("phone", "TEXT NOT NULL DEFAULT ''"),
+        ("bio", "TEXT NOT NULL DEFAULT ''"),
+    ):
+        if _col not in cols:
+            conn.execute(f"ALTER TABLE users ADD COLUMN {_col} {_ddl}")
     conn.commit()
 
 
