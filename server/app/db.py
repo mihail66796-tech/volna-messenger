@@ -112,17 +112,132 @@ def _init_schema(conn: sqlite3.Connection) -> None:
         );
         CREATE UNIQUE INDEX IF NOT EXISTS idx_redeem_codes_code ON redeem_codes(code);
         CREATE INDEX IF NOT EXISTS idx_redeem_codes_used_by ON redeem_codes(used_by);
+
+        CREATE TABLE IF NOT EXISTS email_codes (
+            email      TEXT NOT NULL,
+            purpose    TEXT NOT NULL,
+            code       TEXT NOT NULL,
+            payload    TEXT,
+            expires_at INTEGER NOT NULL,
+            created_at INTEGER NOT NULL,
+            attempts   INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (email, purpose)
+        );
+        CREATE TABLE IF NOT EXISTS payment_requests (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            kind        TEXT NOT NULL DEFAULT 'topup',
+            plan        TEXT NOT NULL DEFAULT '',
+            amount      INTEGER NOT NULL DEFAULT 0,
+            comment     TEXT NOT NULL DEFAULT '',
+            receipt_url TEXT NOT NULL DEFAULT '',
+            status      TEXT NOT NULL DEFAULT 'pending',
+            code        TEXT NOT NULL DEFAULT '',
+            created_at  INTEGER NOT NULL,
+            reviewed_at INTEGER,
+            reviewed_by INTEGER,
+            auto        INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_payment_requests_status ON payment_requests(status, created_at);
+        CREATE TABLE IF NOT EXISTS message_reactions (
+            message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+            user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            emoji      TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY (message_id, user_id, emoji)
+        );
+        CREATE TABLE IF NOT EXISTS message_hidden (
+            message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+            user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            PRIMARY KEY (message_id, user_id)
+        );
+        CREATE TABLE IF NOT EXISTS gift_progress (
+            user_id   INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            gift_id   TEXT NOT NULL,
+            xp        INTEGER NOT NULL DEFAULT 0,
+            sent      INTEGER NOT NULL DEFAULT 0,
+            received  INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (user_id, gift_id)
+        );
+        CREATE TABLE IF NOT EXISTS sticker_packs (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            owner_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            name        TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            published   INTEGER NOT NULL DEFAULT 0,
+            created_at  INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS stickers (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            pack_id    INTEGER NOT NULL REFERENCES sticker_packs(id) ON DELETE CASCADE,
+            url        TEXT NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS user_sticker_packs (
+            user_id      INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            pack_id      INTEGER NOT NULL REFERENCES sticker_packs(id) ON DELETE CASCADE,
+            installed_at INTEGER NOT NULL,
+            PRIMARY KEY (user_id, pack_id)
+        );
+        CREATE TABLE IF NOT EXISTS user_preferences (
+            user_id      INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+            app_icon     TEXT NOT NULL DEFAULT 'default',
+            theme        TEXT NOT NULL DEFAULT 'default',
+            updated_at   INTEGER NOT NULL
+        );
         """
     )
     # Миграции: добавляем новые колонки в существующие БД.
-    cols = {row[1] for row in conn.execute("PRAGMA table_info(users)").fetchall()}
-    for _col, _ddl in (
+    def add_cols(table: str, specs: list[tuple[str, str]]) -> None:
+        existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        for col, ddl in specs:
+            if col not in existing:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+
+    add_cols("users", [
         ("avatar_url", "TEXT"),
         ("phone", "TEXT NOT NULL DEFAULT ''"),
         ("bio", "TEXT NOT NULL DEFAULT ''"),
-    ):
-        if _col not in cols:
-            conn.execute(f"ALTER TABLE users ADD COLUMN {_col} {_ddl}")
+        ("email", "TEXT"),
+        ("email_verified", "INTEGER NOT NULL DEFAULT 0"),
+        ("verified", "INTEGER NOT NULL DEFAULT 0"),
+        ("is_bot", "INTEGER NOT NULL DEFAULT 0"),
+        ("emoji_status", "TEXT NOT NULL DEFAULT ''"),
+        ("premium_plan", "TEXT NOT NULL DEFAULT ''"),
+        ("premium_until", "INTEGER NOT NULL DEFAULT 0"),
+    ])
+    add_cols("chats", [
+        ("kind", "TEXT NOT NULL DEFAULT 'dm'"),
+        ("title", "TEXT NOT NULL DEFAULT ''"),
+        ("username", "TEXT"),
+        ("description", "TEXT NOT NULL DEFAULT ''"),
+        ("owner_id", "INTEGER"),
+        ("avatar_url", "TEXT"),
+        ("pinned", "INTEGER NOT NULL DEFAULT 0"),
+        ("updated_at", "INTEGER NOT NULL DEFAULT 0"),
+    ])
+    add_cols("chat_members", [
+        ("role", "TEXT NOT NULL DEFAULT 'member'"),
+        ("muted", "INTEGER NOT NULL DEFAULT 0"),
+    ])
+    add_cols("messages", [
+        ("reply_to_id", "INTEGER"),
+        ("edited_at", "INTEGER"),
+        ("deleted_for_all", "INTEGER NOT NULL DEFAULT 0"),
+        ("forwarded_from", "TEXT NOT NULL DEFAULT ''"),
+        ("media_url", "TEXT NOT NULL DEFAULT ''"),
+        ("media_type", "TEXT NOT NULL DEFAULT ''"),
+        ("media_name", "TEXT NOT NULL DEFAULT ''"),
+        ("media_size", "INTEGER NOT NULL DEFAULT 0"),
+        ("duration_ms", "INTEGER NOT NULL DEFAULT 0"),
+        ("sticker_id", "INTEGER"),
+        ("call_status", "TEXT NOT NULL DEFAULT ''"),
+        ("call_duration", "INTEGER NOT NULL DEFAULT 0"),
+        ("call_video", "INTEGER NOT NULL DEFAULT 0"),
+        ("service", "TEXT NOT NULL DEFAULT ''"),
+    ])
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users(lower(email)) WHERE email IS NOT NULL AND email != ''")
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_chats_username ON chats(lower(username)) WHERE username IS NOT NULL AND username != ''")
     conn.commit()
 
 
