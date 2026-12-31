@@ -180,6 +180,19 @@ def bearer_token(authorization: str | None) -> str:
     return authorization[7:].strip()
 
 
+def normalize_phone(raw: str) -> tuple[str, str] | None:
+    digits = "".join(ch for ch in raw if ch.isdigit())
+    if not digits:
+        return None
+    if len(digits) == 11 and digits[0] in ("7", "8"):
+        digits = "7" + digits[1:]
+    elif len(digits) == 10:
+        digits = "7" + digits
+    if len(digits) != 11 or not digits.startswith("7"):
+        return None
+    return "+" + digits, digits
+
+
 def get_user(user_id: int) -> dict[str, Any] | None:
     return db.query_one("SELECT * FROM users WHERE id=?", (user_id,))
 
@@ -223,6 +236,7 @@ def public_user(row: dict[str, Any]) -> dict[str, Any]:
         "avatar_color": row["avatar_color"],
         "avatar_url": row.get("avatar_url"),
         "phone": row.get("phone") or "",
+        "phone_verified": bool(row.get("phone_verified", 0)),
         "bio": row.get("bio") or "",
         "email": row.get("email") or "",
         "email_verified": bool(row.get("email_verified", 0)),
@@ -762,11 +776,17 @@ async def update_me(
         fields.append("username=?")
         values.append(username)
     if payload.phone is not None:
-        phone = payload.phone.strip()
-        if phone and not re.match(r"^[0-9+()\- ]{5,24}$", phone):
-            raise HTTPException(status_code=422, detail="Некорректный номер телефона")
-        fields.append("phone=?")
-        values.append(phone)
+        raw_phone = payload.phone.strip()
+        if raw_phone:
+            parsed_phone = normalize_phone(raw_phone)
+            if not parsed_phone:
+                raise HTTPException(status_code=422, detail="Некорректный номер телефона")
+            phone_display, phone_norm = parsed_phone
+            fields.extend(["phone=?", "phone_norm=?", "phone_verified=?"])
+            values.extend([phone_display, phone_norm, 1])
+        else:
+            fields.extend(["phone=?", "phone_norm=?", "phone_verified=?"])
+            values.extend(["", "", 0])
     if payload.bio is not None:
         bio = payload.bio.strip()
         if len(bio) > MAX_BIO_LEN:
@@ -873,19 +893,30 @@ async def search_users(
     user: dict[str, Any] = Depends(current_user),
 ) -> dict[str, Any]:
     term = q.strip().lower()
-    if term:
-        rows = db.query(
-            """SELECT * FROM users
-               WHERE id != ? AND (username LIKE ? OR lower(display_name) LIKE ?)
-               ORDER BY username LIMIT 20""",
-            (user["id"], f"%{term}%", f"%{term}%"),
-        )
-    else:
-        rows = db.query(
-            "SELECT * FROM users WHERE id != ? ORDER BY created_at DESC LIMIT 20",
-            (user["id"],),
-        )
-    return {"users": [public_user(r) for r in rows]}
+    if not term:
+        return {"users": [], "query": q}
+    uname = term.lstrip("@")
+    rows: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    if uname:
+        for row in db.query(
+            "SELECT * FROM users WHERE id != ? AND lower(username)=? LIMIT 5",
+            (user["id"], uname),
+        ):
+            if int(row["id"]) not in seen:
+                seen.add(int(row["id"]))
+                rows.append(row)
+    parsed_phone = normalize_phone(term)
+    if parsed_phone:
+        _, phone_norm = parsed_phone
+        for row in db.query(
+            """SELECT * FROM users WHERE id != ? AND phone_norm=? AND phone_verified=1 LIMIT 10""",
+            (user["id"], phone_norm),
+        ):
+            if int(row["id"]) not in seen:
+                seen.add(int(row["id"]))
+                rows.append(row)
+    return {"users": [public_user(r) for r in rows], "query": q}
 
 
 # --------------------------------------------------------------------------- #
@@ -1079,8 +1110,8 @@ async def claim_bonus(user: dict[str, Any] = Depends(current_user)) -> dict[str,
 async def topup(
     payload: TopUpIn, user: dict[str, Any] = Depends(current_user)
 ) -> dict[str, Any]:
-    """Бесплатное демо-пополнение баланса."""
-    amount = payload.amount
+    """Демо-пополнение отключено: пополнение только через заявку владельцу."""
+    raise HTTPException(status_code=410, detail="Демо-пополнение отключено. Создайте заявку на пополнение в разделе «Пополнить → Карта».")
     now = db.now_ms()
     with db.transaction() as conn:
         conn.execute("UPDATE users SET balance = balance + ? WHERE id=?", (amount, user["id"]))

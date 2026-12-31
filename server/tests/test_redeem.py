@@ -7,7 +7,7 @@
   * несуществующий код -> «Код не найден»;
   * нормализация регистра и пробелов;
   * атомарность при одновременной активации одним и тем же кодом;
-  * демо-пополнение (вкладка «Демо») реально начисляет тестовые рублики;
+  * демо-пополнение отключено (410);
   * генератор gen_codes.py: 5000 уникальных кодов VOLNA-XXXX-XXXX + вставка в БД;
   * импорт import_codes.py: массовая вставка, дубликаты/невалидные строки.
 
@@ -161,16 +161,14 @@ async def scenario(base: str, ws_base: str, db_path: str, tmpdir: str) -> None:
         bb = (await client.get("/api/wallet", headers=hb)).json()["wallet"]["balance"]
         check(ba + bb == 700 + 500 + 100, f"total coins conserved after race: {ba} + {bb} = 1300")
 
-        # ---- демо-пополнение (вкладка «Демо») -------------------------------
+        # ---- демо-пополнение отключено (2.1.0) ------------------------------
         before = (await client.get("/api/wallet", headers=hb)).json()["wallet"]["balance"]
         r = await client.post("/api/wallet/topup", headers=hb, json={"amount": 300})
-        top = r.json()
-        check(r.status_code == 200 and top["status"] == "demo" and top["credited"] == 300, "POST /wallet/topup -> demo credit 300")
-        check(top["wallet"]["balance"] == before + 300, "demo top-up credits balance")
-        tx = db_rows(db_path, "SELECT amount, kind FROM wallet_transactions WHERE user_id=? ORDER BY id DESC LIMIT 1", (bob_id,))
-        check(tx[0][1] == "demo" and tx[0][0] == 300, "wallet history: demo top-up recorded")
+        check(r.status_code == 410, "POST /wallet/topup disabled -> 410")
+        after = (await client.get("/api/wallet", headers=hb)).json()["wallet"]["balance"]
+        check(after == before, "balance not increased by disabled demo top-up")
         r = await client.post("/api/wallet/topup", headers=hb, json={"amount": 0})
-        check(r.status_code == 422, "demo top-up rejects amount=0")
+        check(r.status_code in (410, 422), "disabled top-up rejects amount=0 too")
 
 
 def bulk_tools_test(tmpdir: str) -> None:

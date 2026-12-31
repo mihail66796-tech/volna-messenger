@@ -24,7 +24,7 @@ from email.utils import parseaddr
 from typing import Any
 
 from fastapi import Depends, File, HTTPException, Query, UploadFile, WebSocket
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
 from . import codes, db
@@ -266,66 +266,211 @@ async def on_user_registered(user_id: int) -> None:
 
 
 # --------------------------------------------------------------------------- #
-# Email-коды
+# Настройки приложения (БД) и почта
 # --------------------------------------------------------------------------- #
+SETTING_EMAIL = "email_settings"
+SETTING_DOWNLOAD = "download_url"
+DEFAULT_DOWNLOAD_URL = "https://gofile.io/d/LwlZn7tb"
+CONTACTS_SALT = "volna-contacts-v1"
+APP_VERSION = "2.1.0"
+APP_VERSION_CODE = 8
+MAX_CONTACT_HASHES = 5000
+EMAIL_NOT_CONFIGURED = "Почта не настроена: владелец должен указать SMTP или Resend в настройках"
+
+
+def get_setting(key: str, default: str = "") -> str:
+    row = db.query_one("SELECT value FROM app_settings WHERE key=?", (key,))
+    return str(row["value"]) if row and row.get("value") is not None else default
+
+
+def set_setting(key: str, value: str) -> None:
+    db.execute(
+        """INSERT INTO app_settings(key, value, updated_at) VALUES (?,?,?)
+           ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at""",
+        (key, value, db.now_ms()),
+    )
+
+
+def _db_email_raw() -> dict[str, Any]:
+    try:
+        raw = get_setting(SETTING_EMAIL, "")
+        return json.loads(raw) if raw else {}
+    except Exception:
+        return {}
+
+
+def resolve_email_config() -> dict[str, Any]:
+    """Приоритет: настройки из БД → переменные окружения."""
+    raw = _db_email_raw()
+    def pick(db_key: str, env_key: str, default: str = "") -> str:
+        val = raw.get(db_key)
+        if val is not None and str(val).strip():
+            return str(val).strip()
+        return (os.environ.get(env_key) or default).strip()
+
+    smtp_host = pick("smtp_host", "SMTP_HOST")
+    smtp_port = pick("smtp_port", "SMTP_PORT", "465")
+    smtp_user = pick("smtp_user", "SMTP_USER")
+    smtp_password = pick("smtp_password", "SMTP_PASS") or (os.environ.get("SMTP_PASSWORD") or "").strip()
+    smtp_tls = raw.get("smtp_tls")
+    if smtp_tls is None:
+        smtp_tls = os.environ.get("SMTP_TLS", "1") != "0"
+    smtp_from = pick("smtp_from", "SMTP_FROM") or pick("mail_from", "MAIL_FROM") or smtp_user or (f"noreply@{smtp_host}" if smtp_host else "")
+    resend_key = pick("resend_api_key", "RESEND_API_KEY")
+    resend_from = pick("resend_from", "MAIL_FROM", "Волна <onboarding@resend.dev>")
+    if not smtp_from:
+        smtp_from = resend_from
+    configured = bool(smtp_host or resend_key)
+    source = "db" if (raw.get("smtp_host") or raw.get("resend_api_key")) else ("env" if configured else "")
+    return {
+        "smtp_host": smtp_host,
+        "smtp_port": int(smtp_port or 465) if str(smtp_port).isdigit() else 465,
+        "smtp_user": smtp_user,
+        "smtp_password": smtp_password,
+        "smtp_from": smtp_from,
+        "smtp_tls": bool(smtp_tls),
+        "resend_api_key": resend_key,
+        "resend_from": resend_from,
+        "mail_from": pick("mail_from", "MAIL_FROM", smtp_from),
+        "configured": configured,
+        "source": source,
+    }
+
+
+def public_email_settings() -> dict[str, Any]:
+    cfg = resolve_email_config()
+    raw = _db_email_raw()
+    return {
+        "configured": cfg["configured"],
+        "source": cfg["source"],
+        "smtp_host": raw.get("smtp_host") or "",
+        "smtp_port": int(raw.get("smtp_port") or 465) if str(raw.get("smtp_port") or "465").isdigit() else 465,
+        "smtp_user": raw.get("smtp_user") or "",
+        "smtp_from": raw.get("smtp_from") or "",
+        "smtp_tls": bool(raw.get("smtp_tls", True)),
+        "resend_from": raw.get("resend_from") or "",
+        "mail_from": raw.get("mail_from") or "",
+        "password_set": bool(cfg["smtp_password"]),
+        "resend_key_set": bool(cfg["resend_api_key"]),
+        "effective_smtp_host": cfg["smtp_host"],
+        "effective_from": cfg["mail_from"] or cfg["smtp_from"],
+        "download_url": get_setting(SETTING_DOWNLOAD, DEFAULT_DOWNLOAD_URL) or DEFAULT_DOWNLOAD_URL,
+    }
+
+
 def _email_provider_configured() -> bool:
-    return bool(os.environ.get("SMTP_HOST") or os.environ.get("RESEND_API_KEY"))
+    return bool(resolve_email_config()["configured"])
 
 
-def send_email_code(to_email: str, code: str, purpose: str) -> bool:
-    """Отправляет письмо с кодом. Возвращает True, если провайдер настроен и принял письмо."""
-    subject = "Код подтверждения «Волна»" if purpose == "register" else "Код входа в «Волну»"
-    text = f"Ваш код: {code}\nОн действует 10 минут. Никому не сообщайте этот код.\n\n— Мессенджер «Волна»"
-    smtp_host = os.environ.get("SMTP_HOST", "").strip()
-    if smtp_host:
-        port = int(os.environ.get("SMTP_PORT", "465"))
-        user = os.environ.get("SMTP_USER", "")
-        password = os.environ.get("SMTP_PASSWORD", "")
-        sender = os.environ.get("SMTP_FROM", user or f"noreply@{smtp_host}")
+def _require_email_configured() -> dict[str, Any]:
+    cfg = resolve_email_config()
+    if not cfg["configured"]:
+        raise HTTPException(status_code=503, detail=EMAIL_NOT_CONFIGURED)
+    return cfg
+
+
+def _message_html(code: str, purpose: str) -> str:
+    title = "Подтверждение регистрации" if purpose == "register" else "Вход в аккаунт"
+    return (
+        "<div style=\"font-family:Arial,sans-serif;max-width:520px;margin:0 auto;padding:24px;"
+        "background:#f4f8ff;border-radius:16px;color:#10233f\">"
+        "<h2 style=\"margin:0 0 8px;color:#2b8cff\">Волна</h2>"
+        f"<p style=\"margin:0 0 16px;font-size:15px\">{title}</p>"
+        f"<div style=\"font-size:38px;font-weight:bold;letter-spacing:8px;text-align:center;"
+        f"background:#ffffff;border-radius:12px;padding:18px 8px;margin:12px 0\">{code}</div>"
+        "<p style=\"font-size:14px\">Код действует <b>10 минут</b>. Никому не сообщайте его.</p>"
+        "<p style=\"font-size:13px;color:#60738f\">Если вы не запрашивали код — просто проигнорируйте это письмо.</p>"
+        "</div>"
+    )
+
+
+def send_email(to_email: str, subject: str, text: str, html: str | None = None) -> str:
+    """Отправляет письмо через SMTP (БД→env) или Resend. 503 — не настроено, 502 — ошибка отправки."""
+    cfg = _require_email_configured()
+    from email.message import EmailMessage
+
+    def build_message(sender: str) -> EmailMessage:
+        m = EmailMessage()
+        m["From"] = sender
+        m["To"] = to_email
+        m["Subject"] = subject
+        m.set_content(text)
+        if html:
+            m.add_alternative(html, subtype="html")
+        return m
+
+    if cfg["smtp_host"]:
+        host = cfg["smtp_host"]
+        port = int(cfg["smtp_port"])
+        user = cfg["smtp_user"]
+        password = cfg["smtp_password"]
+        sender = cfg["smtp_from"] or cfg["mail_from"] or user or f"noreply@{host}"
         try:
             if port == 465:
-                server = smtplib.SMTP_SSL(smtp_host, port, timeout=15)
+                server = smtplib.SMTP_SSL(host, port, timeout=15)
             else:
-                server = smtplib.SMTP(smtp_host, port, timeout=15)
-                if os.environ.get("SMTP_TLS", "1") != "0":
+                server = smtplib.SMTP(host, port, timeout=15)
+                server.ehlo()
+                if cfg["smtp_tls"] and port != 25:
                     server.starttls()
+                    server.ehlo()
             if user:
                 server.login(user, password)
-            msg = f"From: {sender}\r\nTo: {to_email}\r\nSubject: {subject}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{text}"
-            server.sendmail(sender, [to_email], msg.encode("utf-8"))
+            server.send_message(build_message(sender), from_addr=sender, to_addrs=[to_email])
             server.quit()
-            return True
+            return "smtp"
+        except HTTPException:
+            raise
         except Exception as exc:
             print(f"[email] SMTP error: {exc}")
-            raise HTTPException(status_code=502, detail="Не удалось отправить письмо с кодом")
-    resend_key = os.environ.get("RESEND_API_KEY", "").strip()
-    if resend_key:
-        sender = os.environ.get("SMTP_FROM", "Волна <onboarding@resend.dev>")
-        body = json.dumps({"from": sender, "to": [to_email], "subject": subject, "text": text}).encode("utf-8")
+            raise HTTPException(status_code=502, detail=f"Не удалось отправить письмо: {exc}")
+    if cfg["resend_api_key"]:
+        sender = cfg["resend_from"] or cfg["mail_from"] or "Волна <onboarding@resend.dev>"
+        payload: dict[str, Any] = {"from": sender, "to": [to_email], "subject": subject, "text": text}
+        if html:
+            payload["html"] = html
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(
             "https://api.resend.com/emails",
             data=body,
-            headers={"Authorization": f"Bearer {resend_key}", "Content-Type": "application/json"},
+            headers={"Authorization": f"Bearer {cfg['resend_api_key']}", "Content-Type": "application/json"},
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                return 200 <= resp.status < 300
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                if not (200 <= resp.status < 300):
+                    raise HTTPException(status_code=502, detail=f"Resend вернул статус {resp.status}")
+            return "resend"
+        except HTTPException:
+            raise
         except Exception as exc:
             print(f"[email] Resend error: {exc}")
-            raise HTTPException(status_code=502, detail="Не удалось отправить письмо с кодом")
-    # DEV/тестовый режим без провайдера: код печатается в лог и возвращается в dev_code
-    print(f"[email][dev] {purpose} code for {to_email}: {code}")
-    return False
+            raise HTTPException(status_code=502, detail=f"Не удалось отправить письмо: {exc}")
+    raise HTTPException(status_code=503, detail=EMAIL_NOT_CONFIGURED)
 
 
-def _store_email_code(email: str, purpose: str, payload: dict[str, Any]) -> tuple[str, bool]:
+def send_email_code(to_email: str, code: str, purpose: str) -> str:
+    """Письмо с 6-значным кодом на русском. Возвращает провайдера."""
+    subject = "Волна — код подтверждения"
+    text = (
+        f"Ваш код подтверждения: {code}\n\n"
+        f"Код действует 10 минут. Никому не сообщайте его.\n"
+        f"Если вы не запрашивали код — просто проигнорируйте это письмо.\n\n"
+        f"— Мессенджер «Волна»"
+    )
+    return send_email(to_email, subject, text, _message_html(code, purpose))
+
+
+def _store_email_code(email: str, purpose: str, payload: dict[str, Any]) -> str:
+    """Проверяет лимиты, отправляет письмо и только после успешной отправки сохраняет код."""
     now = db.now_ms()
     existing = db.query_one("SELECT * FROM email_codes WHERE email=? AND purpose=?", (email, purpose))
     if existing and now - int(existing["created_at"]) < EMAIL_RESEND_COOLDOWN_MS:
         wait = max(1, (EMAIL_RESEND_COOLDOWN_MS - (now - int(existing["created_at"]))) // 1000)
         raise HTTPException(status_code=429, detail=f"Подождите {wait} с перед повторной отправкой кода")
+    _require_email_configured()
     code = f"{secrets.randbelow(1000000):06d}"
+    send_email_code(email, code, purpose)
     db.execute(
         """INSERT INTO email_codes(email, purpose, code, payload, expires_at, created_at, attempts)
            VALUES (?,?,?,?,?,?,0)
@@ -334,8 +479,7 @@ def _store_email_code(email: str, purpose: str, payload: dict[str, Any]) -> tupl
              created_at=excluded.created_at, attempts=0""",
         (email, purpose, code, json.dumps(payload, ensure_ascii=False), now + EMAIL_CODE_TTL_MS, now),
     )
-    delivered = send_email_code(email, code, purpose)
-    return code, delivered
+    return code
 
 
 class EmailRequestIn(BaseModel):
@@ -375,7 +519,7 @@ async def _email_request_register(payload: EmailRequestIn) -> dict[str, Any]:
         raise HTTPException(status_code=409, detail="Этот юзернейм занят")
     if db.query_one("SELECT id FROM users WHERE lower(email)=?", (email,)):
         raise HTTPException(status_code=409, detail="Эта почта уже используется")
-    code, delivered = _store_email_code(
+    _store_email_code(
         email,
         "register",
         {
@@ -384,10 +528,7 @@ async def _email_request_register(payload: EmailRequestIn) -> dict[str, Any]:
             "password_hash": core.hash_password(password),
         },
     )
-    resp: dict[str, Any] = {"ok": True, "email": email, "expires_in": 600, "cooldown": 60, "delivered": delivered}
-    if not delivered:
-        resp["dev_code"] = code
-    return resp
+    return {"ok": True, "email": email, "expires_in": 600, "cooldown": 60, "delivered": True}
 
 
 async def _email_verify(payload: EmailVerifyIn) -> dict[str, Any]:
@@ -450,11 +591,8 @@ async def _email_request_login(payload: EmailLoginRequestIn) -> dict[str, Any]:
     email = (user.get("email") or "").strip().lower()
     if not email:
         raise HTTPException(status_code=422, detail="У аккаунта не указана почта — войдите по паролю")
-    code, delivered = _store_email_code(email, "login", {"user_id": user["id"]})
-    resp: dict[str, Any] = {"ok": True, "email": email, "expires_in": 600, "cooldown": 60, "delivered": delivered}
-    if not delivered:
-        resp["dev_code"] = code
-    return resp
+    _store_email_code(email, "login", {"user_id": user["id"]})
+    return {"ok": True, "email": email, "expires_in": 600, "cooldown": 60, "delivered": True}
 
 
 # --------------------------------------------------------------------------- #
@@ -755,6 +893,44 @@ async def _imap_loop() -> None:
         await asyncio.sleep(30)
 
 
+class EmailSettingsIn(BaseModel):
+    smtp_host: str | None = Field(default=None, max_length=255)
+    smtp_port: int | None = Field(default=None, ge=1, le=65535)
+    smtp_user: str | None = Field(default=None, max_length=255)
+    smtp_password: str | None = Field(default=None, max_length=512)
+    smtp_from: str | None = Field(default=None, max_length=255)
+    smtp_tls: bool | None = None
+    resend_api_key: str | None = Field(default=None, max_length=512)
+    resend_from: str | None = Field(default=None, max_length=255)
+    mail_from: str | None = Field(default=None, max_length=255)
+    clear_password: bool = False
+    clear_resend_key: bool = False
+    download_url: str | None = Field(default=None, max_length=512)
+
+
+class EmailTestIn(BaseModel):
+    to: str = Field(max_length=254)
+
+
+class DownloadSettingsIn(BaseModel):
+    download_url: str = Field(max_length=512)
+
+
+class ContactsMatchIn(BaseModel):
+    hashes: list[str] = Field(default_factory=list)
+
+
+def phone_digits(norm_phone: str) -> str:
+    digits = "".join(ch for ch in norm_phone if ch.isdigit())
+    if len(digits) == 11 and digits[0] == "8":
+        digits = "7" + digits[1:]
+    return digits
+
+
+def phone_hash(phone_digits_value: str) -> str:
+    return hashlib.sha256((CONTACTS_SALT + phone_digits_value).encode("utf-8")).hexdigest()
+
+
 # --------------------------------------------------------------------------- #
 # Установка маршрутов
 # --------------------------------------------------------------------------- #
@@ -784,6 +960,142 @@ def install(app) -> None:
     @app.post("/api/auth/email/verify-code")
     async def email_verify_code(payload: EmailVerifyIn) -> dict[str, Any]:
         return await _email_verify(payload)
+
+    # ---------- app info, download, invite ----------
+    @app.get("/api/app/info")
+    async def app_info() -> dict[str, Any]:
+        url = get_setting(SETTING_DOWNLOAD, DEFAULT_DOWNLOAD_URL) or DEFAULT_DOWNLOAD_URL
+        return {
+            "app_name": "Волна",
+            "version": APP_VERSION,
+            "version_code": APP_VERSION_CODE,
+            "download_url": url,
+            "apk_url": url,
+            "download_endpoint": "https://volna-server-k6id.onrender.com/download",
+            "invite_text": "Я в «Волне» — мессенджер без рекламы. Скачать: https://volna-server-k6id.onrender.com/download",
+            "email_configured": _email_provider_configured(),
+            "contacts_salt": CONTACTS_SALT,
+            "server_time": db.now_ms(),
+        }
+
+    @app.get("/download")
+    async def download_redirect() -> RedirectResponse:
+        url = get_setting(SETTING_DOWNLOAD, DEFAULT_DOWNLOAD_URL) or DEFAULT_DOWNLOAD_URL
+        return RedirectResponse(url=url, status_code=302)
+
+    @app.get("/api/invite")
+    async def invite_info(user: dict[str, Any] = Depends(core.current_user)) -> dict[str, Any]:
+        url = get_setting(SETTING_DOWNLOAD, DEFAULT_DOWNLOAD_URL) or DEFAULT_DOWNLOAD_URL
+        sep = "&" if "?" in url else "?"
+        link = f"{url}{sep}invite={user['username']}"
+        text = "Я в «Волне» — мессенджер без рекламы. Скачать: https://volna-server-k6id.onrender.com/download"
+        return {
+            "username": user["username"],
+            "user_id": user["id"],
+            "download_url": url,
+            "link": link,
+            "text": text,
+            "invite_text": text,
+        }
+
+    # ---------- admin: email & download settings ----------
+    @app.get("/api/admin/settings/email")
+    async def admin_get_email_settings(user: dict[str, Any] = Depends(core.current_user)) -> dict[str, Any]:
+        require_owner(user)
+        return public_email_settings()
+
+    @app.put("/api/admin/settings/email")
+    async def admin_put_email_settings(
+        payload: EmailSettingsIn, user: dict[str, Any] = Depends(core.current_user)
+    ) -> dict[str, Any]:
+        require_owner(user)
+        raw = dict(_db_email_raw())
+        for key in ("smtp_host", "smtp_user", "smtp_from", "resend_from", "mail_from"):
+            val = getattr(payload, key, None)
+            if val is not None:
+                raw[key] = val.strip()
+        if payload.smtp_port is not None:
+            raw["smtp_port"] = int(payload.smtp_port)
+        if payload.smtp_tls is not None:
+            raw["smtp_tls"] = bool(payload.smtp_tls)
+        if payload.smtp_password:
+            raw["smtp_password"] = payload.smtp_password.strip()
+        if payload.clear_password:
+            raw.pop("smtp_password", None)
+        if payload.resend_api_key:
+            raw["resend_api_key"] = payload.resend_api_key.strip()
+        if payload.clear_resend_key:
+            raw.pop("resend_api_key", None)
+        if payload.smtp_host is not None and not payload.smtp_host.strip():
+            raw.pop("smtp_host", None)
+        set_setting(SETTING_EMAIL, json.dumps(raw, ensure_ascii=False))
+        if payload.download_url is not None and payload.download_url.strip():
+            url = payload.download_url.strip()
+            if not (url.startswith("http://") or url.startswith("https://")):
+                raise HTTPException(status_code=422, detail="Ссылка для скачивания должна начинаться с http(s)://")
+            set_setting(SETTING_DOWNLOAD, url)
+        return public_email_settings()
+
+    @app.post("/api/admin/settings/email/test")
+    async def admin_test_email(
+        payload: EmailTestIn, user: dict[str, Any] = Depends(core.current_user)
+    ) -> dict[str, Any]:
+        require_owner(user)
+        to_email = payload.to.strip().lower()
+        if not core.EMAIL_RE.match(to_email):
+            raise HTTPException(status_code=422, detail="Некорректный email")
+        _require_email_configured()
+        provider = send_email(
+            to_email,
+            "Волна — проверка почты",
+            "Это тестовое письмо от сервера «Волна». Если вы его получили — отправка писем настроена правильно.\n\n— Мессенджер «Волна»",
+            "<div style=\"font-family:Arial,sans-serif;padding:16px\"><h2 style=\"color:#2b8cff\">Волна</h2>"
+            "<p>Это тестовое письмо от сервера «Волна». Если вы его получили — отправка писем настроена правильно.</p></div>",
+        )
+        return {"ok": True, "provider": provider, "message": f"Тестовое письмо отправлено на {to_email} ({provider})", "to": to_email}
+
+    @app.get("/api/admin/settings/download")
+    async def admin_get_download(user: dict[str, Any] = Depends(core.current_user)) -> dict[str, Any]:
+        require_owner(user)
+        url = get_setting(SETTING_DOWNLOAD, DEFAULT_DOWNLOAD_URL) or DEFAULT_DOWNLOAD_URL
+        return {"download_url": url, "default_download_url": DEFAULT_DOWNLOAD_URL}
+
+    @app.put("/api/admin/settings/download")
+    async def admin_put_download(
+        payload: DownloadSettingsIn, user: dict[str, Any] = Depends(core.current_user)
+    ) -> dict[str, Any]:
+        require_owner(user)
+        url = payload.download_url.strip()
+        if not (url.startswith("http://") or url.startswith("https://")):
+            raise HTTPException(status_code=422, detail="Ссылка должна начинаться с http(s)://")
+        set_setting(SETTING_DOWNLOAD, url)
+        return {"ok": True, "download_url": url}
+
+    # ---------- contacts by phone hashes ----------
+    @app.post("/api/contacts/match")
+    async def match_contacts(
+        payload: ContactsMatchIn, user: dict[str, Any] = Depends(core.current_user)
+    ) -> dict[str, Any]:
+        hashes = []
+        for h in payload.hashes[:MAX_CONTACT_HASHES]:
+            if isinstance(h, str) and re.match(r"^[0-9a-fA-F]{64}$", h.strip()):
+                hashes.append(h.strip().lower())
+        if not hashes:
+            return {"users": [], "matched": 0}
+        wanted = set(hashes)
+        rows = db.query(
+            "SELECT * FROM users WHERE id != ? AND phone_norm != '' AND phone_verified=1 ORDER BY id LIMIT 5000",
+            (user["id"],),
+        )
+        matched = []
+        for row in rows:
+            norm = phone_digits(row.get("phone_norm") or row.get("phone") or "")
+            if norm and phone_hash(norm) in wanted:
+                matched.append(core.public_user(row))
+                if len(matched) >= 200:
+                    break
+        return {"users": matched, "matched": len(matched), "salt": CONTACTS_SALT}
+
 
     # ---------- payment info & requests ----------
     @app.get("/api/payment/info")

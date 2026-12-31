@@ -111,8 +111,10 @@ async def scenario(base: str, ws_base: str) -> None:
         r = await client.get("/api/me", headers=ha)
         check(r.status_code == 200 and r.json()["user"]["username"] == alice_u, "GET /api/me -> alice profile")
         r = await client.get(f"/api/users/search?q={bob_u[:4]}", headers=ha)
+        check(r.status_code == 200 and r.json()["users"] == [], "partial username search returns nobody (strict exact match)")
+        r = await client.get(f"/api/users/search?q={bob_u}", headers=ha)
         found = [u["username"] for u in r.json()["users"]]
-        check(r.status_code == 200 and bob_u in found and alice_u not in found, "search bob by username (self excluded)")
+        check(r.status_code == 200 and bob_u in found and alice_u not in found, "exact username search finds bob (self excluded)")
 
         # -- create private chat -------------------------------------------- #
         r = await client.post("/api/chats", headers=ha, json={"username": bob_u})
@@ -222,11 +224,9 @@ async def scenario(base: str, ws_base: str) -> None:
             r = await client.post("/api/wallet/bonus", headers=ha)
             check(r.json()["claimed"] is False and r.json()["wallet"]["balance"] == 600, "second daily bonus rejected (same day)")
             r = await client.post("/api/wallet/topup", headers=ha, json={"amount": 300})
-            top = r.json()
-            check(
-                r.status_code == 200 and top["status"] == "demo" and top["credited"] == 300 and top["wallet"]["balance"] == 900,
-                "demo top-up (no real payments) credits +300: 600 -> 900",
-            )
+            check(r.status_code == 410, "demo top-up endpoint disabled (410)")
+            r = await client.get("/api/wallet", headers=ha)
+            check(r.json()["wallet"]["balance"] == 600, "balance unchanged after disabled demo top-up")
 
             # -- gifts: catalog, buy, send ---------------------------------- #
             r = await client.get("/api/gifts/catalog")
@@ -239,7 +239,7 @@ async def scenario(base: str, ws_base: str) -> None:
 
             r = await client.post("/api/gifts/buy", headers=ha, json={"gift_id": "star"})
             bought = r.json()
-            check(r.status_code == 200 and bought["balance"] == 780, "buy star gift: 900 - 120 = 780")
+            check(r.status_code == 200 and bought["balance"] == 480, "buy star gift: 600 - 120 = 480")
             inv = {i["gift_id"]: i["count"] for i in bought["inventory"]}
             check(inv["star"] == 1, "inventory has 1 star after purchase")
 
@@ -247,7 +247,7 @@ async def scenario(base: str, ws_base: str) -> None:
             check(r.status_code == 200, "POST /gifts/send -> 200")
             sent = r.json()
             check(sent["message"]["type"] == "gift" and sent["message"]["gift"]["name"] == "Золотая звезда", "gift message has gift payload")
-            check(sent["balance"] == 780, "sending owned gift does not charge again")
+            check(sent["balance"] == 480, "sending owned gift does not charge again")
             inv = {i["gift_id"]: i["count"] for i in sent["inventory"]}
             check(inv["star"] == 0, "inventory star consumed after send")
 
@@ -260,11 +260,11 @@ async def scenario(base: str, ws_base: str) -> None:
             gift_msgs = [m for m in r.json()["messages"] if m["type"] == "gift"]
             check(len(gift_msgs) == 1 and gift_msgs[0]["gift"]["price"] == 120, "gift persisted in history with catalog data")
 
-            # buy-and-send in one call (heart = 50): 780 - 50 = 730
+            # buy-and-send in one call (heart = 50): 480 - 50 = 430
             r = await client.post(
                 "/api/gifts/buy-and-send", headers=ha, json={"chat_id": chat_id, "gift_id": "heart", "text": "Просто так"}
             )
-            check(r.status_code == 200 and r.json()["balance"] == 730, "buy-and-send heart: 780 - 50 = 730")
+            check(r.status_code == 200 and r.json()["balance"] == 430, "buy-and-send heart: 480 - 50 = 430")
             ev_b, _ = await recv_until(
                 ws_b, lambda e: e.get("type") == "message" and e["message"].get("gift_id") == "heart"
             )
@@ -276,7 +276,7 @@ async def scenario(base: str, ws_base: str) -> None:
 
             # wallet endpoint reflects final balance
             r = await client.get("/api/wallet", headers=ha)
-            check(r.json()["wallet"]["balance"] == 730, "GET /wallet final balance = 730")
+            check(r.json()["wallet"]["balance"] == 430, "GET /wallet final balance = 430")
             r = await client.get("/api/gifts/inventory", headers=ha)
             check(all(i["count"] == 0 for i in r.json()["inventory"]), "inventory empty after sends")
 

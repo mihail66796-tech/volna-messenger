@@ -179,6 +179,11 @@ def _init_schema(conn: sqlite3.Connection) -> None:
             installed_at INTEGER NOT NULL,
             PRIMARY KEY (user_id, pack_id)
         );
+        CREATE TABLE IF NOT EXISTS app_settings (
+            key        TEXT PRIMARY KEY,
+            value      TEXT NOT NULL DEFAULT '',
+            updated_at INTEGER NOT NULL DEFAULT 0
+        );
         CREATE TABLE IF NOT EXISTS user_preferences (
             user_id      INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
             app_icon     TEXT NOT NULL DEFAULT 'default',
@@ -197,6 +202,8 @@ def _init_schema(conn: sqlite3.Connection) -> None:
     add_cols("users", [
         ("avatar_url", "TEXT"),
         ("phone", "TEXT NOT NULL DEFAULT ''"),
+        ("phone_norm", "TEXT NOT NULL DEFAULT ''"),
+        ("phone_verified", "INTEGER NOT NULL DEFAULT 0"),
         ("bio", "TEXT NOT NULL DEFAULT ''"),
         ("email", "TEXT"),
         ("email_verified", "INTEGER NOT NULL DEFAULT 0"),

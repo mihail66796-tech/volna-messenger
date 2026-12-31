@@ -8,7 +8,9 @@ import base64
 import json
 import os
 import socket
+import sqlite3
 import subprocess
+import threading
 import sys
 import tempfile
 import time
@@ -18,6 +20,79 @@ import httpx
 SERVER_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CHECKS: list[str] = []
 PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/lvB4WQAAAABJRU5ErkJggg==")
+
+
+class FakeSMTP(threading.Thread):
+    """Минимальный SMTP-сервер для проверки реальной отправки писем без внешней сети."""
+    def __init__(self, host: str = "127.0.0.1") -> None:
+        super().__init__(daemon=True)
+        self.sock = socket.socket()
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind((host, 0))
+        self.sock.listen(5)
+        self.host, self.port = self.sock.getsockname()
+        self.messages: list[bytes] = []
+        self._stopped = False
+
+    def run(self) -> None:
+        self.sock.settimeout(0.5)
+        while not self._stopped:
+            try:
+                conn, _ = self.sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                self._handle(conn)
+            except Exception:
+                pass
+            finally:
+                try: conn.close()
+                except Exception: pass
+
+    def _handle(self, conn: socket.socket) -> None:
+        f = conn.makefile("rwb", buffering=0)
+        conn.sendall(b"220 localhost fake SMTP\r\n")
+        while True:
+            line = f.readline()
+            if not line:
+                break
+            cmd = line.decode("utf-8", "replace").strip()
+            up = cmd.upper()
+            if up.startswith("EHLO") or up.startswith("HELO"):
+                conn.sendall(b"250-localhost\r\n250 OK\r\n")
+            elif up.startswith("MAIL FROM") or up.startswith("RCPT TO") or up.startswith("RSET"):
+                conn.sendall(b"250 OK\r\n")
+            elif up.startswith("DATA"):
+                conn.sendall(b"354 End data with <CR><LF>.<CR><LF>\r\n")
+                data = b""
+                while True:
+                    dl = f.readline()
+                    if not dl or dl in (b".\r\n", b".\n"):
+                        break
+                    data += dl
+                self.messages.append(data)
+                conn.sendall(b"250 OK queued\r\n")
+            elif up.startswith("QUIT"):
+                conn.sendall(b"221 Bye\r\n")
+                break
+            else:
+                conn.sendall(b"250 OK\r\n")
+
+    def stop(self) -> None:
+        self._stopped = True
+        try: self.sock.close()
+        except Exception: pass
+
+
+def read_code(db_path: str, email: str, purpose: str) -> str:
+    con = sqlite3.connect(db_path, timeout=10)
+    try:
+        row = con.execute("SELECT code FROM email_codes WHERE email=? AND purpose=?", (email, purpose)).fetchone()
+        return row[0] if row else ""
+    finally:
+        con.close()
 
 
 def check(cond: bool, label: str) -> None:
@@ -31,17 +106,33 @@ def free_port() -> int:
     s = socket.socket(); s.bind(("127.0.0.1", 0)); p = s.getsockname()[1]; s.close(); return p
 
 
-async def scenario(base: str) -> None:
+async def scenario(base: str, db_path: str, smtp_port: int) -> None:
     ws_base = "ws://" + base[len("http://"):]
     async with httpx.AsyncClient(base_url=base, timeout=30.0) as c:
         sfx = str(int(time.time() * 1000))[-7:]
 
-        # 1. Email-регистрация и вход по коду
+        # 1. Email-регистрация и вход по коду (реальная отправка через SMTP)
         email = f"alice{sfx}@example.com"
         uname = f"alicev2{sfx}"
         r = await c.post("/api/auth/email/request-code", json={"email": email, "username": uname, "display_name": "Алиса Вторая", "password": "pass1234"})
-        check(r.status_code == 200 and r.json().get("ok") and len(r.json().get("dev_code", "")) == 6, "email: запрос кода регистрации (dev_code 6 цифр)")
-        code = r.json()["dev_code"]
+        check(r.status_code == 503 and "Почта не настроена" in r.json().get("detail", ""), "email: без настроек почты -> 503 без dev_code")
+        check("dev_code" not in r.text, "email: dev_code отсутствует в ответе")
+        r = await c.post("/api/auth/login", json={"username": "owner", "password": "owner123456"})
+        check(r.status_code == 200, "owner входит для настройки почты")
+        ho = {"Authorization": f"Bearer {r.json()['token']}"}
+        r = await c.get("/api/admin/settings/email", headers=ho)
+        check(r.status_code == 200 and r.json()["configured"] is False, "GET настроек почты owner: не настроено")
+        r = await c.put("/api/admin/settings/email", headers=ho, json={
+            "smtp_host": "127.0.0.1", "smtp_port": smtp_port, "smtp_user": "",
+            "smtp_from": "noreply@volna.test", "smtp_tls": False,
+        })
+        check(r.status_code == 200 and r.json()["configured"] is True and r.json()["source"] == "db", "PUT настроек почты owner: SMTP сохранён в БД")
+        r = await c.post("/api/admin/settings/email/test", headers=ho, json={"to": "owner@example.com"})
+        check(r.status_code == 200 and r.json().get("ok") is True, "POST тестового письма -> 200")
+        r = await c.post("/api/auth/email/request-code", json={"email": email, "username": uname, "display_name": "Алиса Вторая", "password": "pass1234"})
+        check(r.status_code == 200 and r.json().get("ok") is True and "dev_code" not in r.json(), "email: запрос кода регистрации -> 200 (письмо отправлено, без dev_code)")
+        code = read_code(db_path, email, "register")
+        check(len(code) == 6 and code.isdigit(), "email: в БД сохранён 6-значный код")
         r2 = await c.post("/api/auth/email/request-code", json={"email": email, "username": uname, "display_name": "Алиса Вторая", "password": "pass1234"})
         check(r2.status_code == 429, "email: повторный запрос раньше 60 с -> 429")
         r = await c.post("/api/auth/email/verify-code", json={"email": email, "code": "000000", "purpose": "register"})
@@ -52,8 +143,9 @@ async def scenario(base: str) -> None:
         r = await c.post("/api/auth/email/verify-code", json={"email": email, "code": code, "purpose": "register"})
         check(r.status_code == 400, "email: код одноразовый")
         r = await c.post("/api/auth/email/login-code/request", json={"email": email})
-        check(r.status_code == 200 and r.json().get("dev_code"), "email: запрос кода входа")
-        r = await c.post("/api/auth/email/verify-code", json={"email": email, "code": r.json()["dev_code"], "purpose": "login"})
+        check(r.status_code == 200 and r.json().get("ok") and "dev_code" not in r.json(), "email: запрос кода входа (без dev_code)")
+        login_code = read_code(db_path, email, "login")
+        r = await c.post("/api/auth/email/verify-code", json={"email": email, "code": login_code, "purpose": "login"})
         check(r.status_code == 200 and r.json()["token"], "email: вход по коду -> токен")
         r = await c.post("/api/auth/email/request-code", json={"email": "bad", "username": uname, "display_name": "X", "password": "pass1234"})
         check(r.status_code == 422, "email: некорректный email -> 422")
@@ -360,15 +452,59 @@ async def scenario(base: str) -> None:
         check(st["owner"] is True and st["imap_configured"] is False, "админ-статус owner: IMAP не настроен без переменных")
         check(st["payment"]["card_number"] == "2200701235407175", "админ-статус содержит карту оплаты")
 
+        # 14. 2.1.0: ссылка скачивания, приглашение, точный поиск, контакты по хэшам, телефон, демо отключено
+        r = await c.get("/api/app/info")
+        info = r.json()
+        check(r.status_code == 200 and info["download_url"] == "https://gofile.io/d/LwlZn7tb", "app info: download_url по умолчанию — зеркало gofile")
+        check(info["invite_text"] == "Я в «Волне» — мессенджер без рекламы. Скачать: https://volna-server-k6id.onrender.com/download", "app info: invite_text с ссылкой на /download")
+        r = await c.get("/download", follow_redirects=False)
+        check(r.status_code == 302 and r.headers["location"] == "https://gofile.io/d/LwlZn7tb", "GET /download -> 302 на ссылку из настроек")
+        r = await c.put("/api/admin/settings/download", headers=ho, json={"download_url": "https://example.com/volna.apk"})
+        check(r.status_code == 200 and r.json()["download_url"] == "https://example.com/volna.apk", "PUT /api/admin/settings/download owner -> 200")
+        r = await c.get("/api/admin/settings/download", headers=ha)
+        check(r.status_code == 403, "настройки скачивания только owner -> 403")
+        r = await c.get("/download", follow_redirects=False)
+        check(r.status_code == 302 and r.headers["location"] == "https://example.com/volna.apk", "GET /download -> 302 на новую ссылку")
+        r = await c.get("/api/admin/settings/download", headers=ho)
+        check(r.status_code == 200 and r.json()["download_url"] == "https://example.com/volna.apk", "GET /api/admin/settings/download owner -> 200")
+        r = await c.put("/api/admin/settings/download", headers=ho, json={"download_url": "https://gofile.io/d/LwlZn7tb"})
+        r = await c.get("/api/invite", headers=ha)
+        check(r.status_code == 200 and r.json()["text"].startswith("Я в «Волне»") and "download" in r.json()["text"], "GET /api/invite содержит invite_text со ссылкой")
+        # телефон: нормализация и флаг verified
+        r = await c.patch("/api/me", headers=hb, json={"phone": "8 (999) 123-45-67"})
+        check(r.status_code == 200 and r.json()["user"]["phone"] == "+79991234567" and r.json()["user"]["phone_verified"] is True, "телефон нормализован в +7XXXXXXXXXX и phone_verified=true")
+        r = await c.patch("/api/me", headers=hb, json={"phone": "123"})
+        check(r.status_code == 422, "некорректный телефон -> 422")
+        # поиск только точный
+        r = await c.get("/api/users/search?q=" + new_uname[:5], headers=hb)
+        check(r.status_code == 200 and r.json()["users"] == [], "поиск по части логина ничего не возвращает")
+        r = await c.get("/api/users/search?q=" + new_uname, headers=hb)
+        check(any(u["username"] == new_uname for u in r.json()["users"]), "поиск по точному username находит пользователя")
+        r = await c.get("/api/users/search?q=+7 (999) 123-45-67", headers=ha)
+        check(any(u["username"] == bob_u for u in r.json()["users"]), "поиск по точному телефону (8/7 нормализация) находит пользователя")
+        # контакты по хэшам телефонной книги
+        salt = info["contacts_salt"]
+        import hashlib as _hl
+        h_known = _hl.sha256((salt + "79991234567").encode()).hexdigest()
+        h_unknown = _hl.sha256((salt + "79000000000").encode()).hexdigest()
+        r = await c.post("/api/contacts/match", headers=ha, json={"hashes": [h_known, h_unknown]})
+        check(r.status_code == 200 and any(u["username"] == bob_u for u in r.json()["users"]) and r.json()["matched"] == 1, "POST /api/contacts/match находит только совпавший номер")
+        # демо-пополнение отключено
+        r = await c.post("/api/wallet/topup", headers=ha, json={"amount": 300})
+        check(r.status_code == 410, "POST /api/wallet/topup отключён (410)")
+
+
 
 def main() -> int:
     port = free_port(); base = f"http://127.0.0.1:{port}"
+    smtp = FakeSMTP(); smtp.start()
     tmpdir = tempfile.mkdtemp(prefix="volna-v2-")
+    db_path = os.path.join(tmpdir, "test.db")
     env = dict(os.environ)
     for k in ("SMTP_HOST", "RESEND_API_KEY", "BANK_IMAP_HOST", "BANK_IMAP_USER", "OWNER_PASSWORD"):
         env.pop(k, None)
     env.update({
-        "DATABASE_PATH": os.path.join(tmpdir, "test.db"),
+        "DATABASE_PATH": db_path,
         "AVATAR_DIR": os.path.join(tmpdir, "avatars"),
         "UPLOAD_DIR": os.path.join(tmpdir, "uploads"),
         "STICKER_DIR": os.path.join(tmpdir, "stickers"),
@@ -392,8 +528,8 @@ def main() -> int:
                 time.sleep(0.2)
         else:
             raise RuntimeError("Server did not start; log:\n" + open(log_path).read())
-        print(f"Server started on {base}")
-        asyncio.run(scenario(base))
+        print(f"Server started on {base} (fake SMTP on {smtp.port})")
+        asyncio.run(scenario(base, db_path, smtp.port))
         print(f"\nALL {len(CHECKS)} CHECKS PASSED")
         return 0
     finally:
@@ -403,6 +539,7 @@ def main() -> int:
         except subprocess.TimeoutExpired:
             proc.kill()
         log.close()
+        smtp.stop()
 
 
 def test_v2() -> None:

@@ -75,7 +75,7 @@ async def scenario(base: str, tmpdir: str, admin_secret: str) -> None:
         r = await client.patch("/api/me", headers=ha, json={"display_name": "Алиса Новая", "phone": "+7 914 443-59-33", "bio": "Люблю подарки"})
         check(r.status_code == 200, "PATCH /api/me (имя, телефон, био)")
         u = r.json()["user"]
-        check(u["display_name"] == "Алиса Новая" and u["phone"] == "+7 914 443-59-33" and u["bio"] == "Люблю подарки", "профиль обновился")
+        check(u["display_name"] == "Алиса Новая" and u["phone"] == "+79144435933" and u["phone_verified"] is True and u["bio"] == "Люблю подарки", "профиль обновился, телефон нормализован и подтверждён")
         r = await client.patch("/api/me", headers=ha, json={"phone": "abc"})
         check(r.status_code == 422, "некорректный телефон -> 422")
 
